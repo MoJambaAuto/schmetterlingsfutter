@@ -100,6 +100,12 @@ const isTok = (s) => typeof s === 'string' && /^[a-f0-9]{32,64}$/.test(s);
 const isPair = (s) => typeof s === 'string' && /^[A-Z2-9]{6}$/.test(s);
 const isDeck = (s) => typeof s === 'string' && /^[a-z0-9_-]{1,32}$/.test(s);
 const isJt = (s) => typeof s === 'string' && /^[a-f0-9]{32}$/.test(s);
+/* Nachbesserung 2 (Zweitprüfung Runde 2, 17.12.2026): Einladungen aus einer App, die vor dem Teilen fragt („Ist das dein Schatz?“),
+   tragen beim Dienst ein Kennzeichen vor dem Beitritts-Nachweis (pairs.jt = 'c' + Nachweis). Ohne neue Spalte, also ohne Datenbank-Umbau. */
+const JT_CK = 'c';
+/* An der Länge erkennen: Ein Nachweis allein hat 32 Hex-Zeichen und beginnt bei jeder 16. Einladung selbst mit „c“ */
+const jtMarked = (v) => typeof v === 'string' && v.length === 33 && v[0] === JT_CK && isJt(v.slice(1));
+const jtOf = (v) => (jtMarked(v) ? v.slice(1) : v);
 /* Vergleich ohne Zeitverrat (Laufzeit hängt nicht davon ab, ab welcher Stelle die Zeichenfolgen abweichen) */
 function sameStr(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
@@ -108,6 +114,31 @@ function sameStr(a, b) {
 }
 const PAIR_NEW_IP_DAY = 20, PAIR_NEW_DAY = 3000, PAIR_JOIN_IP_DAY = 30;
 const now = () => Date.now();
+
+/* ---- Mengenbremsen für verbundene Geräte (17.12.2026, Fachprüfung B2) ----
+   Das Gratis-Konto teilt sich 100.000 Anfragen und 100.000 geschriebene D1-Zeilen am Tag (und 500 MB je Datenbank) mit allem anderen.
+   Ein einzelnes Skript mit gültigem Paar konnte bisher unbegrenzt Nachrichten und Decks ablegen. Jetzt:
+   - Nachrichten: je Absender (Prüfsumme aus Tag + IP, wie bei der Paar-Anlage) MSG_IP_DAY am Tag, alle zusammen MSG_DAY.
+   - Ablage je Paar: höchstens MAX_MSGS_PER_PAIR Nachrichten und MAX_PAIR_CHARS Zeichen; die ältesten fallen zuerst raus (wie bisher bei der Anzahl).
+   - Abgleich: je Absender MATCH_IP_DAY am Tag, je Gerät höchstens MAX_DECKS verschiedene Decks.
+   - Mitteilungs-Abo: je Absender PUSH_IP_DAY am Tag; dieselbe Adresse wird nicht neu geschrieben.
+   - Je Gerät und Art eine Minutenbremse im Speicher (nur dieser Server-Prozess, kostet nichts) gegen hängende Apps und Schleifen.
+   Gezählt wird nur, was durchgelassen wird; abgelehnte Anfragen schreiben nichts. Gegen sehr viele Anfragen von sehr vielen Absendern
+   hilft das nicht: Die 100.000 Anfragen am Tag zählt Cloudflare vor dem Dienst. */
+const MSG_IP_DAY = 3000, MSG_DAY = 15000, MAX_PAIR_CHARS = 3 * 1024 * 1024, MATCH_IP_DAY = 400, MAX_DECKS = 40, PUSH_IP_DAY = 60;
+const PER_MIN = { send: 120, match: 30, push: 10, read: 300, nauth: 60 }; /* nauth: Fehlversuche ohne gültigen Zugang je Absender (Nachbesserung 3) */
+const perMin = new Map();
+function tooFast(kind, key, t, env) {
+  const w = Math.floor(t / 60000), k = kind + '|' + key, e = perMin.get(k);
+  if (!e || e.w !== w) { if (perMin.size > 20000) perMin.clear(); perMin.set(k, { w, n: 1 }); return false; }
+  return ++e.n > lim(env, 'PER_MIN_' + kind, PER_MIN[kind]);
+}
+const UPDATE_FIRST = 'Bitte aktualisiere zuerst deine App: einmal ganz schließen und neu öffnen. Dann klappt das Verbinden.';
+/* Nur für lokale Tests (`wrangler dev --var DEV:1 --var LIM_MSG_IP_DAY:3`): Grenzen herabsetzen. Live gelten immer die Werte oben. */
+function lim(env, name, def) { const v = env && env.DEV === '1' ? Number(env['LIM_' + name]) : NaN; return Number.isFinite(v) && v > 0 ? v : def; }
+/* Tages- und Wochen-Decks (bock_20261109, vorlieben_90002950) zählen als eine Deck-Familie */
+const DECK_FAM = "CASE WHEN deck GLOB '*_[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]' THEN substr(deck, 1, length(deck) - 9) ELSE deck END";
+const deckFam = (d) => (/_\d{8}$/.test(d) ? d.slice(0, -9) : d);
 
 /* Idee spenden: anonyme Vorschläge für neue Inhalte. Keine Paar- oder Geräte-Kennung, nur Datum, Art und Text. */
 const IDEA_KINDS = ['frage', 'date', 'botschaft', 'piek', 'thema', 'sonstiges'];
@@ -233,6 +264,15 @@ async function rateTotal(env, t, kind, limit) {
   const day = new Date(t).toISOString().slice(0, 10);
   const r = await env.DB.prepare('SELECT COALESCE(SUM(n), 0) AS n FROM buehne_rate WHERE day = ? AND kind = ?').bind(day, kind).first();
   return !(r && r.n >= limit);
+}
+/* Gesamtzähler je Tag und Art in einer einzigen Zeile (who = '*', 17.12.2026): Prüfen liest genau eine Zeile, Zählen schreibt eine.
+   rateTotal summiert dagegen über alle Absender des Tages – bei jeder Nachricht wüchse das Lesen mit der Zahl der Nutzer. */
+async function allLeft(env, t, kind, limit) {
+  const r = await env.DB.prepare('SELECT n FROM buehne_rate WHERE day = ? AND who = ? AND kind = ?').bind(new Date(t).toISOString().slice(0, 10), '*', kind).first();
+  return !(r && r.n >= limit);
+}
+async function allAdd(env, t, kind) {
+  await env.DB.prepare('INSERT INTO buehne_rate (day, who, kind, n) VALUES (?, ?, ?, 1) ON CONFLICT(day, who, kind) DO UPDATE SET n = n + 1').bind(new Date(t).toISOString().slice(0, 10), '*', kind).run();
 }
 async function buList(env, body, t) {
   const voter = isKey(body.key) ? await keyHash(body.key) : null;
@@ -392,12 +432,13 @@ async function handle(req, env, ctx) {
   if (url.pathname === '/pair/new') {
     if (!isDev(body.dev)) return err('dev', 400, req, env);
     if (body.jt !== undefined && !isJt(body.jt)) return err('input', 400, req, env);
+    if (body.ck !== undefined && (body.ck !== 1 || !isJt(body.jt))) return err('input', 400, req, env); /* ck: 1 nur mit Nachweis */
     if (!(await rateTotal(env, t, 'pairnew', PAIR_NEW_DAY))) return err('later', 429, req, env);
     if (!(await rate(env, req, t, 'pairnew', PAIR_NEW_IP_DAY))) return err('limit', 429, req, env);
     for (let i = 0; i < 5; i++) {
       const id = randomCode(6), tok = randomHex(16);
       try {
-        await env.DB.prepare('INSERT INTO pairs (id, created, a_dev, a_tok, last_seen, jt) VALUES (?, ?, ?, ?, ?, ?)').bind(id, t, body.dev, tok, t, body.jt || null).run();
+        await env.DB.prepare('INSERT INTO pairs (id, created, a_dev, a_tok, last_seen, jt) VALUES (?, ?, ?, ?, ?, ?)').bind(id, t, body.dev, tok, t, body.jt ? (body.ck === 1 ? JT_CK + body.jt : body.jt) : null).run();
         return json({ pair: id, token: tok }, 200, req, env);
       } catch (e) { /* ID-Kollision: nochmal */ }
     }
@@ -407,12 +448,24 @@ async function handle(req, env, ctx) {
   if (url.pathname === '/pair/join') {
     if (!isPair(body.pair) || !isDev(body.dev)) return err('input', 400, req, env);
     if (!(await rate(env, req, t, 'pairjoin', PAIR_JOIN_IP_DAY))) return err('limit', 429, req, env);
+    /* 3.75.0 (B9, Zweitprüfung 17.12.2026): Ältere Apps schicken beim Beitreten sofort Jahrestage, Geburtstag und Vorlieben – ohne
+       „Ist das dein Schatz?“. Neue Kopplungen deshalb nur mit einer App, die erst fragt (ck: 1). Bestehende Paare sind nicht betroffen.
+       Der Text steht so im Fehler, weil ältere Apps unbekannte Fehler wörtlich anzeigen. */
+    if (body.ck !== 1) return err(UPDATE_FIRST, 426, req, env);
     const p = await env.DB.prepare('SELECT * FROM pairs WHERE id = ?').bind(body.pair).first();
-    if (!p) return err('unknown', 404, req, env);
-    /* Neue Paare (ab 3.48.0) verlangen den Beitritts-Nachweis aus dem geheimen Teil des Codes – die Paar-ID allein reicht nicht */
-    if (p.jt && !(isJt(body.jt) && sameStr(body.jt, p.jt))) return err(isJt(body.jt) ? 'unknown' : 'update', isJt(body.jt) ? 404 : 426, req, env);
+    /* Neue Paare (ab 3.48.0) verlangen den Beitritts-Nachweis aus dem geheimen Teil des Codes – die Paar-ID allein reicht nicht.
+       Nachbesserung 4 (Zweitprüfung Runde 4, 18.12.2026): Vor einem gültigen Nachweis antwortet der Dienst immer gleich (404 unknown) –
+       ob es die Kennung gibt, ob der Nachweis fehlt oder falsch ist, ob das Paar aus der Zeit vor 3.48.0 stammt (ohne Nachweis, dort kam
+       vorher „full“ oder „inviter“). Vorher hießen diese Fälle 404, 426 update, 409 full oder 426 inviter; daran ließ sich ohne den Code
+       erkennen, welche Kennungen vergeben sind. Aktuelle Apps senden den Nachweis immer mit; ältere Apps bekommen oben UPDATE_FIRST. */
+    const want = p ? jtOf(p.jt) : null;
+    if (!want || !(isJt(body.jt) && sameStr(body.jt, want))) return err('unknown', 404, req, env);
     if (p.a_dev === body.dev) return err('same device', 409, req, env);
     if (p.b_dev && p.b_dev !== body.dev) return err('full', 409, req, env);
+    /* Nachbesserung 2 (Zweitprüfung Runde 2, 17.12.2026): Eine Einladung aus einer älteren App schickt Jahrestage, Geburtstag und
+       Vorlieben, sobald jemand beitritt – ohne „Ist das dein Schatz?“. Neue Kopplungen deshalb nur zu gekennzeichneten Einladungen.
+       Erst nach dem Nachweis geprüft (verrät nur dem, der den Code hat, etwas). Bestehende Paare (b_dev gesetzt) sind nicht betroffen. */
+    if (!p.b_dev && !jtMarked(p.jt)) return err('inviter', 426, req, env);
     const tok = randomHex(16);
     await env.DB.prepare('UPDATE pairs SET b_dev = ?, b_tok = ?, last_seen = ? WHERE id = ? AND (b_dev IS NULL OR b_dev = ?)').bind(body.dev, tok, t, body.pair, body.dev).run();
     return json({ token: tok }, 200, req, env);
@@ -457,8 +510,20 @@ async function handle(req, env, ctx) {
     return json({ ok: true }, 200, req, env);
   }
 
+  /* Nachbesserung 3 (Zweitprüfung Runde 3, 17.12.2026): Ohne gültigen Zugang antwortet der Dienst überall gleich (401 auth) – auch beim
+     Trennen. Nachbesserung 2 hatte dort „Paar weg“ (200 gone) von „Zugang falsch“ (401) unterschieden; daran ließ sich ohne Zugang erkennen,
+     welche Paar-Kennungen vergeben sind. Wiederholte Fehlversuche je Absender (Prüfsumme aus Tag und IP) bremst eine Minutenbremse im Speicher
+     (429, wie bei verbundenen Geräten nur dieser Server-Prozess, schreibt nichts). Anfragen mit gültigem Zugang zählen nicht mit – Trennen
+     mit gültigem Zugang bleibt ungebremst. Die App wertet 401 beim Trennen als „Dienst kennt die Verbindung nicht mehr“, nie als „gelöscht“. */
   const a = await auth(env, body);
-  if (!a) return err('auth', 401, req, env);
+  if (!a) {
+    const who = await shortHash(new Date(t).toISOString().slice(0, 10) + '|' + (req.headers.get('CF-Connecting-IP') || 'local') + '|nauth');
+    return tooFast('nauth', who, t, env) ? err('slow', 429, req, env) : err('auth', 401, req, env);
+  }
+  if (url.pathname !== '/pair/leave') { /* Trennen nie bremsen */
+    const p = url.pathname, kind = p === '/msg/send' ? 'send' : p === '/match/put' || p === '/match/clear' ? 'match' : p.startsWith('/push/') ? 'push' : 'read';
+    if (tooFast(kind, a.pair.id + '|' + a.dev, t, env)) return err('slow', 429, req, env);
+  }
   if (t - (a.pair.last_seen || 0) > 3600000) await env.DB.prepare('UPDATE pairs SET last_seen = ? WHERE id = ?').bind(t, a.pair.id).run(); // höchstens stündlich: spart Schreibkontingent
 
   /* ---- Status ---- */
@@ -483,6 +548,9 @@ async function handle(req, env, ctx) {
   /* ---- Mitteilungen: Push-Adresse dieses Geräts merken oder vergessen ---- */
   if (url.pathname === '/push/sub') {
     if (!pushEndpointOk(body.endpoint, env)) return err('input', 400, req, env);
+    const cur = await env.DB.prepare('SELECT endpoint FROM push_subs WHERE pair_id = ? AND dev = ?').bind(a.pair.id, a.dev).first();
+    if (cur && cur.endpoint === body.endpoint) return json({ ok: true }, 200, req, env); /* nichts Neues: nicht schreiben */
+    if (!(await rate(env, req, t, 'push', lim(env, 'PUSH_IP_DAY', PUSH_IP_DAY)))) return err('limit', 429, req, env);
     await env.DB.prepare('INSERT INTO push_subs (pair_id, dev, endpoint, updated, last_push) VALUES (?, ?, ?, ?, 0) ON CONFLICT(pair_id, dev) DO UPDATE SET endpoint = excluded.endpoint, updated = excluded.updated')
       .bind(a.pair.id, a.dev, body.endpoint, t).run();
     return json({ ok: true }, 200, req, env);
@@ -496,11 +564,15 @@ async function handle(req, env, ctx) {
     if (!isDeck(body.deck) || !Array.isArray(body.hashes) || body.hashes.length > MAX_HASHES) return err('input', 400, req, env);
     if (!body.hashes.every((h) => typeof h === 'string' && /^[A-Za-z0-9_-]{8,64}$/.test(h))) return err('hash', 400, req, env);
     const uniq = Array.from(new Set(body.hashes));
+    const c = await env.DB.prepare('SELECT COUNT(DISTINCT f) AS n, COALESCE(SUM(f = ?), 0) AS have FROM (SELECT ' + DECK_FAM + ' AS f FROM answers WHERE pair_id = ? AND dev = ?)').bind(deckFam(body.deck), a.pair.id, a.dev).first();
+    if (c && !c.have && c.n >= lim(env, 'MAX_DECKS', MAX_DECKS)) return err('decks', 429, req, env);
+    if (!(await rate(env, req, t, 'match', lim(env, 'MATCH_IP_DAY', MATCH_IP_DAY)))) return err('limit', 429, req, env);
     await env.DB.prepare('INSERT INTO answers (pair_id, dev, deck, hashes, updated) VALUES (?, ?, ?, ?, ?) ON CONFLICT(pair_id, dev, deck) DO UPDATE SET hashes = excluded.hashes, updated = excluded.updated')
       .bind(a.pair.id, a.dev, body.deck, JSON.stringify(uniq), t).run();
     // Tages-Decks (z. B. bock_20261109): ältere Tage desselben Geräts aufräumen
     const m = /^([a-z]+)_\d{8}$/.exec(body.deck);
-    if (m) await env.DB.prepare("DELETE FROM answers WHERE pair_id = ? AND dev = ? AND deck LIKE ? AND deck != ?").bind(a.pair.id, a.dev, m[1] + '\\_%', body.deck).run().catch(() => {});
+    /* 17.12.2026: ESCAPE ergänzt – ohne ihn ist \ in LIKE kein Fluchtzeichen, das Aufräumen fand nie etwas und alte Tages-Decks blieben liegen */
+    if (m) await env.DB.prepare("DELETE FROM answers WHERE pair_id = ? AND dev = ? AND deck LIKE ? ESCAPE '\\' AND deck != ?").bind(a.pair.id, a.dev, m[1] + '\\_%', body.deck).run().catch(() => {});
     return json({ ok: true, updated: t }, 200, req, env);
   }
   /* ---- Match: Schnittmenge holen (nur Hashes, die beide haben) ---- */
@@ -525,8 +597,13 @@ async function handle(req, env, ctx) {
   if (url.pathname === '/msg/send') {
     if (!a.other) return err('no partner', 409, req, env);
     if (typeof body.body !== 'string' || !body.body || body.body.length > MAX_MSG_BODY) return err('input', 400, req, env);
+    if (!(await allLeft(env, t, 'msgall', lim(env, 'MSG_DAY', MSG_DAY)))) return err('later', 429, req, env);
+    if (!(await rate(env, req, t, 'msg', lim(env, 'MSG_IP_DAY', MSG_IP_DAY)))) return err('limit', 429, req, env);
+    await allAdd(env, t, 'msgall');
     await env.DB.prepare('INSERT INTO messages (pair_id, to_dev, body, created) VALUES (?, ?, ?, ?)').bind(a.pair.id, a.other, body.body, t).run();
-    await env.DB.prepare('DELETE FROM messages WHERE pair_id = ? AND id NOT IN (SELECT id FROM messages WHERE pair_id = ? ORDER BY id DESC LIMIT ?)').bind(a.pair.id, a.pair.id, MAX_MSGS_PER_PAIR).run();
+    /* Ablage je Paar begrenzen: nach Anzahl und nach Zeichen, die neuesten bleiben */
+    await env.DB.prepare('DELETE FROM messages WHERE id IN (SELECT id FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY id DESC) AS rn, SUM(LENGTH(body)) OVER (ORDER BY id DESC ROWS UNBOUNDED PRECEDING) AS sz FROM messages WHERE pair_id = ?) WHERE rn > ? OR sz > ?)')
+      .bind(a.pair.id, MAX_MSGS_PER_PAIR, lim(env, 'MAX_PAIR_CHARS', MAX_PAIR_CHARS)).run();
     // Anstupsen, außer bei stillen Nachrichten (quiet: Begrüßung, Lesebestätigung und Ähnliches)
     if (body.quiet !== true && ctx) ctx.waitUntil(pushPartner(env, a.pair.id, a.other));
     return json({ ok: true }, 200, req, env);
@@ -534,7 +611,10 @@ async function handle(req, env, ctx) {
   /* ---- Nachrichten abholen (werden erst mit /msg/ack gelöscht) ---- */
   if (url.pathname === '/msg/pull') {
     const rows = await env.DB.prepare('SELECT id, body, created FROM messages WHERE pair_id = ? AND to_dev = ? ORDER BY id ASC LIMIT 50').bind(a.pair.id, a.dev).all();
-    return json({ joined: !!a.other, messages: rows.results || [] }, 200, req, env);
+    /* Nachbesserung 2: Offene Einladung ohne Kennzeichen (angelegt von einer älteren App) kann niemand mehr annehmen – old: true,
+       damit die aktualisierte App von selbst einen neuen Code holt. Ältere Apps ignorieren das Feld. */
+    const old = a.role === 'a' && !a.other && !jtMarked(a.pair.jt);
+    return json(old ? { joined: false, old: true, messages: rows.results || [] } : { joined: !!a.other, messages: rows.results || [] }, 200, req, env);
   }
   if (url.pathname === '/msg/ack') {
     if (!Array.isArray(body.ids) || body.ids.length > 100 || !body.ids.every((i) => Number.isInteger(i))) return err('input', 400, req, env);

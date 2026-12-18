@@ -3,7 +3,7 @@
 Kleiner Dienst auf Cloudflare Workers + D1 (kostenloser Tarif reicht: 100 000 Anfragen/Tag).
 Er verbindet die Apps zweier Partner. Er sieht **keine Inhalte**:
 
-- Match-Spiele („Gleichklang“): Jede App schickt nur HMAC-Hashes ihrer Ja-Antworten. Den Schlüssel kennen nur die beiden Apps (er steckt im Paar-Code, den der Dienst nie erhält). Der Dienst gibt nur die Hashes zurück, die **beide** geschickt haben. Was nur einer angekreuzt hat, bleibt geheim – auch vor dem Partner.
+- Match-Spiele („Gleichklang“): Jede App schickt nur HMAC-Hashes ihrer Ja-Antworten. Den Schlüssel kennen nur die beiden Apps (er steckt im Paar-Code, den der Dienst nie erhält). Der Dienst gibt nur die Hashes zurück, die **beide** geschickt haben. Was nur einer angekreuzt hat, zeigt er nicht. (Wer überall Ja ankreuzt, erfährt dadurch allerdings jedes Ja des anderen – so steht es seit 3.75.0 auch in der App.)
 - Nachrichten (Botschaften, Gutscheine, Einladungen): Ende-zu-Ende verschlüsselt (AES-GCM), der Dienst lagert sie nur zwischen, bis die Partner-App sie abgeholt hat (spätestens 30 Tage).
 - Paare ohne zweites Gerät werden nach 48 Stunden gelöscht, unbenutzte Paare nach 180 Tagen. „Verbindung trennen“ in der App löscht sofort alles.
 
@@ -30,7 +30,12 @@ Er verbindet die Apps zweier Partner. Er sieht **keine Inhalte**:
 ## Sicherheit (ab 3.48.0)
 
 - **Beitritt nur mit Nachweis:** Neue Apps schicken beim Anlegen `jt` (aus dem geheimen Teil des Codes per HKDF abgeleitet, Zweck „join“). `/pair/join` verlangt denselben Wert; ohne → `426 update`, falsch → `404 unknown`. Alte Paare ohne `jt` gelten weiter.
+- **Neue Kopplungen nur zwischen Apps, die „Ist das dein Schatz?“ fragen (17.12.2026, Fachprüfung B9 und Zweitprüfung Runde 2):** Apps ab 3.75.0 schicken bei `/pair/new` und `/pair/join` `ck: 1`. Beitritt ohne `ck: 1` → `426` mit Hinweis zum Aktualisieren. Eine Einladung aus einer App mit Bestätigung merkt sich der Dienst ohne Datenbank-Umbau als `jt = 'c' + Nachweis`. Noch nicht angenommene Einladungen ohne diese Markierung (angelegt von einer älteren App, die beim ersten Hallo sofort Daten schickt) nimmt der Dienst nicht mehr an: `426 inviter`, erst nach gültigem Nachweis (sonst `404`). Die einladende App bekommt beim Abholen `old: true` und holt ab 3.75.0 von selbst einen neuen Code. Bestehende Paare bleiben unberührt, auch erneutes Beitreten mit demselben Gerät.
+- **Ohne Zugang überall dieselbe Antwort (17.12.2026, Zweitprüfung Runde 3):** Fehlt ein gültiger Zugang, antwortet jeder Paar-Endpunkt `401 {error: 'auth'}` – auch `/pair/leave`, egal ob es das Paar gibt. Fehlversuche je Absender (Prüfsumme aus Tag und IP) bremst eine Minutenbremse (60, dann `429 slow`); Anfragen mit gültigem Zugang zählen nicht mit, Trennen mit gültigem Zugang wird nie gebremst. Die App zählt nur `200` als gelöscht; `401` beim Trennen zeigt sie als „Der Dienst kennt diese Verbindung nicht mehr“. (Nachbesserung 2 hatte kurz `200 {ok, gone}` für fehlende Paare – das verriet ohne Zugang, welche Kennungen vergeben sind.)
+- **Live-Reihenfolge für dieses Update:** erst Dienst, gleich danach App (beide Repos). Umgekehrt würden Apps mit Bestätigung kurz noch auf Einladungen alter Apps treffen, die sofort Daten schicken. In den Minuten dazwischen klappen nur neue Kopplungen nicht.
 - **Bremsen je Absender** (gekürzte Prüfsumme aus Tag + IP, Tabelle `buehne_rate`): Paar anlegen 20/Tag (insgesamt 3.000), Beitritt 30/Tag, Umzug 10/Tag (insgesamt 500, höchstens 150 MB warten gleichzeitig), Zähler 20 Sendungen bzw. 1.500 Zeilen/Tag (insgesamt 30.000 Zeilen). Grund: Cloudflare D1 kostenlos = 500 MB je Datenbank und 100.000 geschriebene Zeilen/Tag; wird das überschritten, steht der ganze Dienst bis 0 Uhr UTC.
+- **Mengenbremsen für verbundene Geräte (17.12.2026, Fachprüfung B2):** Nachrichten 3.000 je Absender und Tag, 15.000 insgesamt; Ablage je Paar höchstens 200 Nachrichten und 3 Mio. Zeichen (älteste fallen raus); Abgleich 400 je Absender und Tag, höchstens 40 Deck-Familien je Gerät; Mitteilungs-Abo 60 neue Adressen je Absender und Tag (gleiche Adresse wird nicht neu geschrieben); je Gerät eine Minutenbremse im Speicher (Senden 120, Abgleich 30, Abo 10, Lesen 300). Trennen wird nie gebremst. Abgelehnt = 429 (`limit`, `later`, `decks`, `slow`). Grenze bleibt: Die 100.000 Anfragen am Tag zählt Cloudflare fürs ganze Konto, auch abgelehnte. Test: `node relay/test/bremsen.test.mjs` (Startbefehl mit herabgesetzten Grenzen steht in der Datei).
+- Aufräumen alter Tages-Decks repariert (17.12.2026): `LIKE` brauchte `ESCAPE '\'`, vorher blieben alte Tages-Decks liegen.
 - `last_seen` wird höchstens stündlich geschrieben (spart Schreibkontingent).
 - Fehlerantworten ohne interne Details (stehen nur im Cloudflare-Protokoll).
 - CORS nur für die echten App-Adressen; lokal `wrangler dev --var DEV:1`.
@@ -67,15 +72,15 @@ Die App nutzt automatisch `http://localhost:8787`, wenn sie selbst von `localhos
 
 | Pfad | Zweck |
 |---|---|
-| `/pair/new` `{dev}` | Paar anlegen → `{pair, token}` |
-| `/pair/join` `{pair, dev}` | Zweites Gerät → `{token}` |
+| `/pair/new` `{dev, jt, ck}` | Paar anlegen → `{pair, token}`; `ck` nur zusammen mit `jt` und nur als `1` (sonst `400`) |
+| `/pair/join` `{pair, dev, jt, ck}` | Zweites Gerät → `{token}`; ohne `ck: 1` (App fragt erst „Ist das dein Schatz?“, ab 3.75.0) → `426` mit Hinweis zum Aktualisieren; Einladung aus einer älteren App → `426 inviter` |
 | `/status` | `{joined, inbox, decks}` |
 | `/match/put` `{deck, hashes[]}` | eigene Hashes ablegen (ersetzt) |
 | `/match/get` `{deck}` | `{mine, partner, matches[]}` – nur Schnittmenge |
 | `/match/clear` `{deck}` | eigene Antworten löschen |
 | `/msg/send` `{body}` | verschlüsselte Nachricht an den Partner |
-| `/msg/pull` / `/msg/ack {ids[]}` | abholen / als gelesen löschen |
-| `/pair/leave` | Paar samt Daten löschen |
+| `/msg/pull` / `/msg/ack {ids[]}` | abholen (offene Einladung einer älteren App: `old: true`) / als gelesen löschen |
+| `/pair/leave` | Paar samt Daten löschen (nur mit gültigem Zugang); sonst `401`, auch wenn es das Paar nicht mehr gibt |
 
 Alle Aufrufe außer `/pair/*` brauchen `pair`, `dev`, `token`.
 
