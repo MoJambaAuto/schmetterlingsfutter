@@ -145,6 +145,9 @@ const IDEA_KINDS = ['frage', 'date', 'botschaft', 'piek', 'thema', 'sonstiges'];
 const IDEA_MIN = 8, IDEA_MAX = 240;
 const IDEA_PER_DAY = 5;       // je Absender-Prüfsumme und Tag
 const IDEA_TOTAL_DAY = 300;   // insgesamt je Tag
+/* 3.75.4 (Datenschutz, Zweitprüfung Runde 3): Eingesandte Texte (Idee spenden, Melden, Frage an uns schicken) löscht die tägliche
+   Bereinigung ein Jahr nach Eingang. Vorher blieben sie unbegrenzt; die Datenschutzerklärung nennt jetzt diese Frist. */
+const IDEA_KEEP_DAYS = 365;
 async function shortHash(text) {
   const d = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
   return Array.from(new Uint8Array(d).slice(0, 3), (x) => x.toString(16).padStart(2, '0')).join(''); // 24 Bit: reicht zum Bremsen, nicht zum Wiedererkennen
@@ -403,7 +406,7 @@ async function handle(req, env, ctx) {
   const url = new URL(req.url);
   if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: corsHeaders(req, env) });
   if (url.pathname === '/.well-known/openai-apps-challenge') return new Response(OPENAI_CHALLENGE, { headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
-  if (url.pathname === '/mcp') return mcp(req); /* 29.11.2026: MCP-Zugang für ChatGPT, nur lesen (src/mcp.js) */
+  if (url.pathname === '/mcp') return mcp(req); /* 29.11.2026: MCP-Zugang für ChatGPT, seit 18.12.2026 auch Claude (?quelle=claude), nur lesen (src/mcp.js) */
   if (url.pathname.startsWith('/umzug/')) return umzug(url, req, env);
   if (url.pathname === '/raum') return raumEingang(req, env); /* 3.66.0: Echtzeit-Spielraum (WebSocket) */
   if (req.method === 'GET') {
@@ -636,6 +639,7 @@ async function cleanup(env) {
     env.DB.prepare('DELETE FROM answers WHERE pair_id NOT IN (SELECT id FROM pairs)'),
     env.DB.prepare('DELETE FROM messages WHERE pair_id NOT IN (SELECT id FROM pairs)'),
     env.DB.prepare('DELETE FROM push_subs WHERE pair_id NOT IN (SELECT id FROM pairs)'),
+    env.DB.prepare('DELETE FROM ideas WHERE day <= ?').bind(new Date(t - IDEA_KEEP_DAYS * 864e5).toISOString().slice(0, 10)),
     env.DB.prepare('DELETE FROM idea_rate WHERE day < ?').bind(new Date(t).toISOString().slice(0, 10)),
     env.DB.prepare('DELETE FROM stats_rate WHERE day < ?').bind(new Date(t).toISOString().slice(0, 10)),
     env.DB.prepare('DELETE FROM buehne_rate WHERE day < ?').bind(new Date(t).toISOString().slice(0, 10)),
